@@ -5,4 +5,4 @@ COPY package*.json ./
 RUN npm install
 COPY . .
 RUN npx prisma generate
-CMD ["node", "src/server.js"]
+CMD ["sh", "-c", "npx prisma db push && node src/server.js"]
