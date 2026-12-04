@@ -8,12 +8,7 @@ const prisma = require('./utils/prisma');
 const app = express();
 const PORT = process.env.PORT || 4000;
 
-app.use(cors({
-  origin: '*',
-  methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization']
-}));
-app.options('*', cors());
+app.use(cors());
 app.use(express.json({ limit: '15mb' }));
 app.use(express.urlencoded({ extended: true }));
 
@@ -75,7 +70,8 @@ async function start() {
       console.log('✅ Paramètres par défaut créés');
     }
 
-    app.listen(PORT, () => {
+  app.listen(PORT, '0.0.0.0', () => {
+
       console.log(`🚀 LookForHome API démarrée sur http://localhost:${PORT}`);
       console.log(`   Environnement : ${process.env.NODE_ENV || 'development'}`);
     });
