@@ -63,7 +63,6 @@ async function initiatePayment(req, res) {
     const userId = req.user.id;
 
     if (!listingId) return res.status(400).json({ error: 'listingId requis' });
-    if (!phone) return res.status(400).json({ error: 'Numéro Mobile Money requis' });
 
     const listing = await prisma.listing.findFirst({
       where: { id: listingId, status: 'PUBLISHED' },
@@ -88,6 +87,7 @@ async function initiatePayment(req, res) {
 
     const amount = Number(listing.visitPrice) || 0;
 
+    // Gratuit : pas de téléphone / paiement requis
     if (amount <= 0) {
       await prisma.unlockedListing.upsert({
         where: { userId_listingId: { userId, listingId } },
@@ -103,7 +103,7 @@ async function initiatePayment(req, res) {
           transactionId: `FREE-${Date.now()}`,
           status: 'SUCCESS',
         },
-      });
+      }).catch(() => {});
       const payload = await buildUnlockedPayload(listingId, new Date());
       return res.status(201).json({
         mode: 'free',
@@ -113,6 +113,8 @@ async function initiatePayment(req, res) {
         ...payload,
       });
     }
+
+    if (!phone) return res.status(400).json({ error: 'Numéro Mobile Money requis' });
 
     // 1) CamerPay (prioritaire si token présent)
     if (camerpay.isConfigured && camerpay.isConfigured()) {
