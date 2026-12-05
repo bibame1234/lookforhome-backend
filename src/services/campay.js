@@ -1,117 +1,182 @@
 /**
- * Service Campay – MTN MoMo & Orange Money (Cameroun)
- * DEMO:  https://demo.campay.net/api
- * LIVE:  https://www.campay.net/api
+ * Service CamerPay – MTN MoMo & Orange Money (Cameroun)
+ * Doc: https://camerpay.biz/docs
  */
 
-const BASE_URL = (process.env.CAMPAY_BASE_URL || 'https://demo.campay.net/api').replace(/\/$/, '');
-
-let cachedToken = null;
-let tokenExpiresAt = 0;
+const BASE_URL = (process.env.CAMERPAY_BASE_URL || 'https://camerpay.biz/api').replace(/\/$/, '');
 
 function isConfigured() {
-  return !!(
-    process.env.CAMPAY_TOKEN ||
-    (process.env.CAMPAY_USERNAME && process.env.CAMPAY_PASSWORD)
-  );
+  return !!(process.env.CAMERPAY_TOKEN && String(process.env.CAMERPAY_TOKEN).trim());
 }
 
-async function getToken() {
-  // Jeton permanent (recommandé)
-  if (process.env.CAMPAY_TOKEN && process.env.CAMPAY_TOKEN.trim()) {
-    return process.env.CAMPAY_TOKEN.trim();
-  }
-
-  if (cachedToken && Date.now() < tokenExpiresAt - 60_000) return cachedToken;
-
-  const username = (process.env.CAMPAY_USERNAME || '').trim();
-  const password = (process.env.CAMPAY_PASSWORD || '').trim();
-  if (!username || !password) {
-    throw new Error('Campay non configuré (USERNAME/PASSWORD ou TOKEN manquant dans .env)');
-  }
-
-  const url = `${BASE_URL}/token/`;
-  console.log('[Campay] token →', url);
-
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ username, password }),
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    console.error('[Campay] token error', res.status, data);
-    throw new Error(
-      data.message || data.detail || data.error ||
-      `Token Campay impossible (HTTP ${res.status}). Vérifie USERNAME/PASSWORD et CAMPAY_BASE_URL.`
-    );
-  }
-  cachedToken = data.token || data.access || data.access_token;
-  if (!cachedToken) {
-    throw new Error('Réponse token Campay sans jeton. Vérifie les identifiants.');
-  }
-  tokenExpiresAt = Date.now() + 55 * 60 * 1000;
-  return cachedToken;
-}
-
-async function initCollect({ amount, phone, description, externalReference }) {
-  const token = await getToken();
-
-  // Téléphone : chiffres uniquement, avec 237
-  let from = String(phone || '').replace(/\D/g, '');
-  if (from.length === 9) from = '237' + from;
-  if (!from.startsWith('237') || from.length < 12) {
-    throw new Error('Numéro invalide. Utilise un numéro MTN/Orange au format 6XXXXXXXX');
-  }
-
-  // Montant entier XAF
-  const amt = Math.max(1, Math.round(Number(amount) || 0));
-
-  const body = {
-    amount: String(amt),
-    currency: 'XAF',
-    from,
-    description: String(description || 'LookForHome').slice(0, 100),
-    external_reference: String(externalReference || '').slice(0, 100),
+function authHeaders() {
+  return {
+    Authorization: `Bearer ${String(process.env.CAMERPAY_TOKEN).trim()}`,
+    'Content-Type': 'application/json',
+    Accept: 'application/json',
   };
+}
 
-  const url = `${BASE_URL}/collect/`;
-  console.log('[Campay] collect →', url, { amount: body.amount, from: body.from });
+function defaultCallbackUrl() {
+  if (process.env.CAMERPAY_CALLBACK_URL) {
+    return process.env.CAMERPAY_CALLBACK_URL.replace(/\/$/, '');
+  }
+  const api = (process.env.PUBLIC_API_URL || process.env.API_URL || 'http://localhost:4000').replace(/\/$/, '');
+  return `${api}/api/visits/webhook/camerpay`;
+}
 
+function defaultReturnUrl() {
+  if (process.env.CAMERPAY_RETURN_URL) {
+    return process.env.CAMERPAY_RETURN_URL;
+  }
+  const front = (process.env.FRONTEND_URL || 'http://127.0.0.1:5500/lookforhome').replace(/\/$/, '');
+  return `${front}/tenant-dashboard.html#debloques`;
+}
+
+/**
+ * Corps strict selon la doc CamerPay (pas de champs inventés).
+ * https://camerpay.biz/docs
+ */
+function buildBody({ amount, phone, paymentMethod, invoiceId, description, callbackUrl, returnUrl }) {
+  let digits = String(phone || '').replace(/\D/g, '');
+  if (digits.startsWith('237') && digits.length >= 12) {
+    digits = digits.slice(3);
+  }
+  if (digits.length !== 9) {
+    throw new Error('Numéro invalide (9 chiffres MTN/Orange attendus)');
+  }
+
+  // Formats acceptés par la doc : "+237 6XX..." ou "6XXXXXXXX"
+  const customer_phone = `+237${digits}`;
+
+  const method =
+    paymentMethod === 'ORANGE_MONEY' ||
+    paymentMethod === 'orange_money' ||
+    paymentMethod === 'ORANGE'
+      ? 'orange_money'
+      : 'mtn_momo';
+
+  return {
+    amount: Math.max(1, Math.round(Number(amount) || 0)),
+    currency: 'XAF',
+    payment_method: method,
+    customer_phone,
+    merchant_invoice_id: String(invoiceId || `LFH-${Date.now()}`).slice(0, 64),
+    description: String(description || 'LookForHome visite').slice(0, 120),
+    merchant_callback_url: callbackUrl || defaultCallbackUrl(),
+    merchant_return_url: returnUrl || defaultReturnUrl(),
+  };
+}
+
+async function postInitiate(url, body) {
   const res = await fetch(url, {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Token ${token}`,
-    },
+    headers: authHeaders(),
     body: JSON.stringify(body),
   });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    console.error('[Campay] collect error', res.status, data);
-    const msg =
-      data.message ||
-      data.detail ||
-      data.error ||
-      (typeof data === 'object' ? JSON.stringify(data) : null) ||
-      `Collecte Campay échouée (HTTP ${res.status})`;
-    throw new Error(msg);
+  const text = await res.text();
+  let data = {};
+  try {
+    data = text ? JSON.parse(text) : {};
+  } catch {
+    data = { raw: text.slice(0, 300) };
   }
-  return data;
+  return { res, data, text };
 }
 
-async function getStatus(reference) {
-  const token = await getToken();
-  const url = `${BASE_URL}/transaction/${encodeURIComponent(reference)}/`;
-  const res = await fetch(url, {
-    headers: { Authorization: `Token ${token}` },
+async function initiatePayment({ amount, phone, paymentMethod, invoiceId, description, callbackUrl, returnUrl }) {
+  if (!isConfigured()) {
+    throw new Error('CAMERPAY_TOKEN manquant');
+  }
+
+  const body = buildBody({
+    amount,
+    phone,
+    paymentMethod,
+    invoiceId,
+    description,
+    callbackUrl,
+    returnUrl,
   });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    console.error('[Campay] status error', res.status, data);
-    throw new Error(data.message || data.detail || `Statut Campay impossible (HTTP ${res.status})`);
+
+  // Endpoints documentés (ordre de tentative)
+  const endpoints = [
+    `${BASE_URL}/payment/initiate`,
+    `${BASE_URL}/v1/payment/initiate`,
+  ];
+
+  let lastError = null;
+
+  for (const url of endpoints) {
+    console.log('[CamerPay] initiate →', url, {
+      amount: body.amount,
+      method: body.payment_method,
+      phone: body.customer_phone,
+      invoice: body.merchant_invoice_id,
+      callback: body.merchant_callback_url,
+    });
+
+    try {
+      const { res, data, text } = await postInitiate(url, body);
+
+      if (res.ok && (data.success !== false)) {
+        // Succès doc : transaction_uuid + pay_url
+        return {
+          ...data,
+          transaction_uuid: data.transaction_uuid || data.uuid || data.id,
+          pay_url: data.pay_url || data.redirect_url || null,
+          status: data.status || 'pending',
+        };
+      }
+
+      // Erreur métier lisible (400 etc.)
+      if (res.status >= 400 && res.status < 500 && data.message) {
+        throw new Error(String(data.message));
+      }
+
+      // 520 / HTML Cloudflare : pas de transaction créée chez eux
+      if (res.status === 520 || (typeof text === 'string' && text.includes('Cloudflare'))) {
+        lastError = new Error(
+          'CamerPay indisponible (erreur 520). Aucune transaction créée. Réessayez plus tard ou contactez le support CamerPay.'
+        );
+        console.error('[CamerPay] 520/Cloudflare sur', url);
+        continue;
+      }
+
+      lastError = new Error(
+        (data && (data.message || data.error)) ||
+          `CamerPay HTTP ${res.status}`
+      );
+      console.error('[CamerPay] initiate error', res.status, data);
+    } catch (e) {
+      if (e.message && !e.message.includes('520') && e.message.includes('Numéro')) throw e;
+      lastError = e;
+      console.error('[CamerPay] fetch error', url, e.message);
+    }
   }
-  return data;
+
+  throw lastError || new Error('CamerPay initiate échoué');
 }
 
-module.exports = { isConfigured, getToken, initCollect, getStatus };
+async function getStatus(transactionUuid) {
+  const candidates = [
+    `${BASE_URL}/payment/${encodeURIComponent(transactionUuid)}`,
+    `${BASE_URL}/payment/status/${encodeURIComponent(transactionUuid)}`,
+    `${BASE_URL}/v1/payment/${encodeURIComponent(transactionUuid)}`,
+    `${BASE_URL}/transactions/${encodeURIComponent(transactionUuid)}`,
+  ];
+  let lastErr = null;
+  for (const u of candidates) {
+    try {
+      const res = await fetch(u, { headers: authHeaders() });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) return data;
+      lastErr = data.message || data.error || `HTTP ${res.status}`;
+    } catch (e) {
+      lastErr = e.message;
+    }
+  }
+  throw new Error(lastErr || 'Statut CamerPay indisponible');
+}
+
+module.exports = { isConfigured, initiatePayment, getStatus, defaultCallbackUrl, defaultReturnUrl };
