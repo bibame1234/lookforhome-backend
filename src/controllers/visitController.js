@@ -222,6 +222,61 @@ async function completeUnlock(visit) {
 
 async function confirmSimulation(req, res) {
   try {
+    // En production avec CamerPay/Campay : JAMAIS débloquer sans statut SUCCESS réel
+    const allowSim = String(process.env.ALLOW_PAYMENT_SIMULATION || '').toLowerCase() === 'true';
+    const livePay =
+      (camerpay.isConfigured && camerpay.isConfigured()) ||
+      (campay.isConfigured && campay.isConfigured());
+    if (livePay && !allowSim) {
+      const { transactionId, listingId } = req.body || {};
+      const userId = req.user.id;
+      // Si une visite SUCCESS existe déjà, renvoyer le payload (idempotent)
+      if (transactionId) {
+        const visit = await prisma.visit.findFirst({ where: { transactionId, userId } });
+        if (visit && visit.status === 'SUCCESS') {
+          const payload = await buildUnlockedPayload(visit.listingId, new Date());
+          return res.json({ message: 'Déjà confirmé', unlocked: true, status: 'SUCCESSFUL', ...payload });
+        }
+        if (visit && visit.transactionId && !String(visit.transactionId).startsWith('SIM-')) {
+          // Vérifier chez CamerPay
+          if (camerpay.isConfigured && camerpay.isConfigured()) {
+            try {
+              const st = await camerpay.getStatus(visit.transactionId);
+              const status = String(st.status || st.transaction_status || st.payment_status || '').toLowerCase();
+              if (['completed', 'successful', 'success', 'paid'].includes(status)) {
+                await completeUnlock(visit);
+                const payload = await buildUnlockedPayload(visit.listingId, new Date());
+                return res.json({ message: 'Paiement confirmé', unlocked: true, status: 'SUCCESSFUL', ...payload });
+              }
+              return res.status(402).json({
+                error: 'Paiement non confirmé par CamerPay',
+                status: status || 'PENDING',
+                unlocked: false,
+              });
+            } catch (e) {
+              return res.status(402).json({ error: 'Impossible de vérifier le paiement', unlocked: false, detail: e.message });
+            }
+          }
+        }
+      }
+      if (listingId) {
+        const existing = await prisma.unlockedListing.findUnique({
+          where: { userId_listingId: { userId, listingId } },
+        });
+        if (existing) {
+          const threeDays = 3 * 24 * 60 * 60 * 1000;
+          if (Date.now() - new Date(existing.unlockedAt).getTime() < threeDays) {
+            const payload = await buildUnlockedPayload(listingId, existing.unlockedAt);
+            return res.json({ unlocked: true, alreadyUnlocked: true, ...payload });
+          }
+        }
+      }
+      return res.status(403).json({
+        error: 'Simulation désactivée : le déblocage nécessite un paiement CamerPay confirmé',
+        unlocked: false,
+      });
+    }
+
     const { transactionId, listingId } = req.body || {};
     const userId = req.user.id;
     let visit = null;
@@ -336,8 +391,9 @@ async function checkPaymentStatus(req, res) {
     if (camerpay.isConfigured && camerpay.isConfigured()) {
       try {
         const st = await camerpay.getStatus(transactionId);
-        const status = String(st.status || st.transaction_status || '').toLowerCase();
-        if (['completed', 'successful', 'success', 'paid'].includes(status)) {
+        const status = String(st.status || st.transaction_status || st.payment_status || (st.data && st.data.status) || '').toLowerCase();
+        console.log('[CamerPay status raw]', JSON.stringify(st).slice(0, 500));
+        if (['completed', 'successful', 'success', 'paid', 'complete', 'ok'].includes(status)) {
           await completeUnlock(visit);
           const payload = await buildUnlockedPayload(visit.listingId, new Date());
           return res.json({ status: 'SUCCESSFUL', unlocked: true, ...payload });
