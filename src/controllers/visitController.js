@@ -464,7 +464,9 @@ async function myUnlocks(req, res) {
       include: {
         listing: {
           select: {
-            id: true, type: true, neighborhood: true, images: true, visitPrice: true, status: true,
+            id: true, type: true, neighborhood: true, description: true, images: true, visitPrice: true, status: true,
+            landlord: { select: { id: true, name: true, whatsapp: true } },
+            submittedBy: { select: { id: true, name: true, whatsapp: true } },
           },
         },
       },
@@ -474,7 +476,14 @@ async function myUnlocks(req, res) {
       unlocks: unlocks.map((u) => ({
         ...u,
         listing: u.listing
-          ? { ...u.listing, images: parseImages(u.listing.images) }
+          ? {
+              ...u.listing,
+              images: parseImages(u.listing.images),
+              contactWhatsapp:
+                (u.listing.landlord && u.listing.landlord.whatsapp) ||
+                (u.listing.submittedBy && u.listing.submittedBy.whatsapp) ||
+                null,
+            }
           : null,
       })),
     });

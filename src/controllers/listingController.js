@@ -130,7 +130,7 @@ async function getPublishedListings(req, res) {
     const { type, neighborhood, city, page = 1, limit = 20 } = req.query;
     const where = { status: 'PUBLISHED' };
     if (type) where.type = type;
-    if (neighborhood) where.neighborhood = { contains: neighborhood };
+    if (neighborhood) where.neighborhood = { contains: neighborhood, mode: 'insensitive' };
     if (city) where.city = String(city).toUpperCase();
 
     const [listings, total] = await Promise.all([
@@ -187,7 +187,7 @@ async function getPublishedListings(req, res) {
       const allImgs = parseImages(l.images);
       const coverImage = allImgs[0] || null;
       const isFree = Number(l.visitPrice) <= 0;
-      const isUnlocked = unlockedIds.includes(l.id) || isFree;
+      const isUnlocked = unlockedIds.includes(l.id);
       const contact =
         (l.landlord && l.landlord.whatsapp) ||
         (l.submittedBy && l.submittedBy.whatsapp) ||
