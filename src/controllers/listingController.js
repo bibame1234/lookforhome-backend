@@ -60,6 +60,13 @@ async function submitListing(req, res) {
       },
     });
 
+    if (data.paymentLink) {
+      try {
+        await prisma.$executeRawUnsafe('ALTER TABLE "listings" ADD COLUMN IF NOT EXISTS "paymentLink" TEXT');
+        await prisma.$executeRawUnsafe('UPDATE "listings" SET "paymentLink" = $1 WHERE id = $2', String(data.paymentLink).trim(), listing.id);
+      } catch (e) { console.warn('paymentLink create:', e.message); }
+    }
+
     res.status(201).json({
       message: 'Soumission envoyée. Elle sera examinée par un administrateur.',
       listing,
@@ -127,6 +134,13 @@ async function deleteMyListing(req, res) {
 
 async function getPublishedListings(req, res) {
   try {
+    // S'assurer que la colonne paymentLink existe (idempotent)
+    try {
+      await prisma.$executeRawUnsafe(
+        'ALTER TABLE "listings" ADD COLUMN IF NOT EXISTS "paymentLink" TEXT'
+      );
+    } catch (e) { /* ignore */ }
+
     const { type, neighborhood, city, page = 1, limit = 20 } = req.query;
     const where = { status: 'PUBLISHED' };
     if (type) where.type = type;
@@ -313,7 +327,6 @@ async function createPublishedListing(req, res) {
         priceDay: data.priceDay != null && data.priceDay !== '' ? Number(data.priceDay) : null,
         images: JSON.stringify(imagesArr),
         visitPrice: Number.isFinite(visitPrice) ? visitPrice : 2000,
-        paymentLink: data.paymentLink ? String(data.paymentLink).trim() : null,
         status: 'PUBLISHED',
         publishedAt: new Date(),
         landlordId: data.landlordId || null,
@@ -357,9 +370,9 @@ async function approveListing(req, res) {
     if (req.body.visitPrice !== undefined && req.body.visitPrice !== null && req.body.visitPrice !== '') {
       dataUpdate.visitPrice = Number(req.body.visitPrice);
     }
+    let paymentLinkToSet = undefined;
     if (req.body.paymentLink !== undefined) {
-      const link = String(req.body.paymentLink || '').trim();
-      dataUpdate.paymentLink = link || null;
+      paymentLinkToSet = String(req.body.paymentLink || '').trim() || null;
     }
     if (req.body.coverIndex != null || req.body.images) {
       const existing = await prisma.listing.findUnique({ where: { id: req.params.id } });
@@ -380,6 +393,21 @@ async function approveListing(req, res) {
         submittedBy: { select: { id: true, name: true, whatsapp: true } },
       },
     });
+
+    if (paymentLinkToSet !== undefined) {
+      try {
+        await prisma.$executeRawUnsafe(
+          'ALTER TABLE "listings" ADD COLUMN IF NOT EXISTS "paymentLink" TEXT'
+        );
+        await prisma.$executeRawUnsafe(
+          'UPDATE "listings" SET "paymentLink" = $1 WHERE id = $2',
+          paymentLinkToSet,
+          req.params.id
+        );
+      } catch (e) {
+        console.warn('paymentLink update:', e.message);
+      }
+    }
 
     res.json({
       message: 'Annonce publiée',

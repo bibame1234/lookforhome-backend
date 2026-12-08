@@ -70,7 +70,19 @@ async function start() {
       console.log('✅ Paramètres par défaut créés');
     }
 
-    app.listen(PORT, () => {
+    (async function ensurePaymentLinkColumn() {
+  try {
+    const prisma = require('./utils/prisma');
+    await prisma.$executeRawUnsafe(
+      'ALTER TABLE "listings" ADD COLUMN IF NOT EXISTS "paymentLink" TEXT'
+    );
+    console.log('[LFH] colonne paymentLink OK');
+  } catch (e) {
+    console.warn('[LFH] paymentLink column:', e.message);
+  }
+})();
+
+app.listen(PORT, () => {
       console.log(`🚀 LookForHome API démarrée sur http://localhost:${PORT}`);
       console.log(`   Environnement : ${process.env.NODE_ENV || 'development'}`);
     });
