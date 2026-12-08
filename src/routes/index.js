@@ -54,6 +54,8 @@ router.get('/listings/:id', optionalAuth, ensure(listingCtrl.getListingById, 'ge
 
 // ========== VISITES / PAIEMENT ==========
 router.post('/visits/initiate', authenticate, requireRole('TENANT'), ensure(visitCtrl.initiatePayment, 'initiatePayment'));
+router.post('/visits/start-link-payment', authenticate, requireRole('TENANT'), ensure(visitCtrl.startLinkPayment, 'startLinkPayment'));
+router.post('/visits/claim-link-payment', authenticate, requireRole('TENANT'), ensure(visitCtrl.claimLinkPayment, 'claimLinkPayment'));
 router.get('/visits/status/:transactionId', authenticate, requireRole('TENANT'), ensure(visitCtrl.checkPaymentStatus, 'checkPaymentStatus'));
 router.post('/visits/confirm-simulation', authenticate, requireRole('TENANT'), ensure(visitCtrl.confirmSimulation, 'confirmSimulation'));
 router.post('/visits/webhook', ensure(visitCtrl.campayWebhook, 'campayWebhook'));

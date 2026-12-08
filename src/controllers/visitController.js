@@ -568,8 +568,125 @@ async function camerpayWebhook(req, res) {
   }
 }
 
+
+async function startLinkPayment(req, res) {
+  try {
+    const { listingId } = req.body || {};
+    const userId = req.user.id;
+    if (!listingId) return res.status(400).json({ error: 'listingId requis' });
+
+    const listing = await prisma.listing.findFirst({
+      where: { id: listingId, status: 'PUBLISHED' },
+    });
+    if (!listing) return res.status(404).json({ error: 'Annonce introuvable' });
+
+    const amount = Number(listing.visitPrice) || 0;
+    if (amount <= 0) {
+      return res.status(400).json({ error: 'Annonce gratuite : pas de lien de paiement' });
+    }
+    if (!listing.paymentLink) {
+      return res.status(400).json({
+        error: 'Aucun lien de paiement CamerPay configuré pour cette annonce. Contactez le support.',
+      });
+    }
+
+    // déjà débloqué ?
+    const existing = await prisma.unlockedListing.findUnique({
+      where: { userId_listingId: { userId, listingId } },
+    });
+    if (existing) {
+      const threeDays = 3 * 24 * 60 * 60 * 1000;
+      if (Date.now() - new Date(existing.unlockedAt).getTime() < threeDays) {
+        const payload = await buildUnlockedPayload(listingId, existing.unlockedAt);
+        return res.json({ alreadyUnlocked: true, unlocked: true, ...payload });
+      }
+    }
+
+    const txId = `LINK-${userId.slice(-6)}-${listingId.slice(-6)}-${Date.now()}`;
+    await prisma.visit.create({
+      data: {
+        userId,
+        listingId,
+        amount,
+        paymentMethod: 'PAYMENT_LINK',
+        transactionId: txId,
+        status: 'PENDING',
+      },
+    });
+
+    return res.status(201).json({
+      mode: 'payment_link',
+      message: 'Redirection vers le lien de paiement',
+      transactionId: txId,
+      paymentLink: listing.paymentLink,
+      amount,
+    });
+  } catch (err) {
+    console.error('startLinkPayment:', err);
+    return res.status(500).json({ error: 'Erreur serveur', detail: err.message });
+  }
+}
+
+async function claimLinkPayment(req, res) {
+  try {
+    const { listingId } = req.body || {};
+    const userId = req.user.id;
+    if (!listingId) return res.status(400).json({ error: 'listingId requis' });
+
+    const listing = await prisma.listing.findFirst({
+      where: { id: listingId, status: 'PUBLISHED' },
+    });
+    if (!listing) return res.status(404).json({ error: 'Annonce introuvable' });
+    if (!listing.paymentLink) {
+      return res.status(400).json({ error: 'Cette annonce n’utilise pas de lien de paiement' });
+    }
+
+    // Visite PENDING récente (2 h) = l’utilisateur est bien passé par « Payer »
+    const since = new Date(Date.now() - 2 * 60 * 60 * 1000);
+    const pending = await prisma.visit.findFirst({
+      where: {
+        userId,
+        listingId,
+        paymentMethod: 'PAYMENT_LINK',
+        status: 'PENDING',
+        createdAt: { gte: since },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+    if (!pending) {
+      return res.status(400).json({
+        error: 'Aucune tentative de paiement récente. Cliquez d’abord sur « Visiter et contacter » puis payez sur CamerPay.',
+        unlocked: false,
+      });
+    }
+
+    await prisma.visit.update({
+      where: { id: pending.id },
+      data: { status: 'SUCCESS' },
+    });
+    await prisma.unlockedListing.upsert({
+      where: { userId_listingId: { userId, listingId } },
+      create: { userId, listingId, unlockedAt: new Date() },
+      update: { unlockedAt: new Date() },
+    });
+
+    const payload = await buildUnlockedPayload(listingId, new Date());
+    return res.json({
+      message: 'Paiement confirmé. Logement débloqué 3 jours.',
+      unlocked: true,
+      ...payload,
+    });
+  } catch (err) {
+    console.error('claimLinkPayment:', err);
+    return res.status(500).json({ error: 'Erreur serveur', detail: err.message });
+  }
+}
+
+
 module.exports = {
   initiatePayment,
+  startLinkPayment,
+  claimLinkPayment,
   camerpayWebhook,
   checkPaymentStatus,
   confirmSimulation,

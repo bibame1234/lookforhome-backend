@@ -151,6 +151,7 @@ async function getPublishedListings(req, res) {
           city: true,
           description: true,
           visitPrice: true,
+          paymentLink: true,
           priceMonth: true,
           priceNight: true,
           priceDay: true,
@@ -206,6 +207,7 @@ async function getPublishedListings(req, res) {
         city: l.city,
         description: l.description,
         visitPrice: l.visitPrice,
+        paymentLink: l.paymentLink || null,
         priceMonth: l.priceMonth,
         priceNight: l.priceNight,
         priceDay: l.priceDay,
@@ -311,6 +313,7 @@ async function createPublishedListing(req, res) {
         priceDay: data.priceDay != null && data.priceDay !== '' ? Number(data.priceDay) : null,
         images: JSON.stringify(imagesArr),
         visitPrice: Number.isFinite(visitPrice) ? visitPrice : 2000,
+        paymentLink: data.paymentLink ? String(data.paymentLink).trim() : null,
         status: 'PUBLISHED',
         publishedAt: new Date(),
         landlordId: data.landlordId || null,
@@ -353,6 +356,10 @@ async function approveListing(req, res) {
     if (req.body.city) dataUpdate.city = String(req.body.city).toUpperCase();
     if (req.body.visitPrice !== undefined && req.body.visitPrice !== null && req.body.visitPrice !== '') {
       dataUpdate.visitPrice = Number(req.body.visitPrice);
+    }
+    if (req.body.paymentLink !== undefined) {
+      const link = String(req.body.paymentLink || '').trim();
+      dataUpdate.paymentLink = link || null;
     }
     if (req.body.coverIndex != null || req.body.images) {
       const existing = await prisma.listing.findUnique({ where: { id: req.params.id } });

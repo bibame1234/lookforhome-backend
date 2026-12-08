@@ -3,9 +3,10 @@ generator client {
 }
 
 datasource db {
-  provider = "postgresql"
+  provider = "sqlite"
   url      = env("DATABASE_URL")
 }
+
 model User {
   id           String   @id @default(cuid())
   name         String
@@ -44,6 +45,7 @@ model Listing {
   city           String    @default("SANGMELIMA")
   description    String
   visitPrice     Int       @default(2000)
+  paymentLink    String?
   priceMonth     Int?
   priceNight     Int?
   priceDay       Int?
