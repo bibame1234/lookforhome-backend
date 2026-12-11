@@ -642,7 +642,7 @@ async function claimLinkPayment(req, res) {
     }
 
     // Visite PENDING récente (2 h) = l’utilisateur est bien passé par « Payer »
-    const since = new Date(Date.now() - 2 * 60 * 60 * 1000);
+    const since = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
     const pending = await prisma.visit.findFirst({
       where: {
         userId,
@@ -683,10 +683,111 @@ async function claimLinkPayment(req, res) {
 }
 
 
+
+async function recoverMyPayments(req, res) {
+  try {
+    const userId = req.user.id;
+    const since = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
+    const threeDaysAgo = new Date(Date.now() - 3 * 24 * 60 * 60 * 1000);
+    const recoveredIds = [];
+
+    // A) Visites SUCCESS sans UnlockedListing → réparer
+    const successes = await prisma.visit.findMany({
+      where: { userId, status: 'SUCCESS', createdAt: { gte: threeDaysAgo } },
+    });
+    for (const visit of successes) {
+      await prisma.unlockedListing.upsert({
+        where: { userId_listingId: { userId, listingId: visit.listingId } },
+        create: { userId, listingId: visit.listingId, unlockedAt: visit.createdAt || new Date() },
+        update: {},
+      });
+      recoveredIds.push(visit.listingId);
+    }
+
+    // B) PENDING avec vrai UUID CamerPay → vérifier statut
+    const pending = await prisma.visit.findMany({
+      where: { userId, status: 'PENDING', createdAt: { gte: since } },
+      orderBy: { createdAt: 'desc' },
+    });
+    for (const visit of pending) {
+      const tx = String(visit.transactionId || '');
+      if (tx.startsWith('LINK-') || tx.startsWith('SIM-') || tx.startsWith('FREE')) continue;
+      if (camerpay.isConfigured && camerpay.isConfigured()) {
+        try {
+          const st = await camerpay.getStatus(tx);
+          const status = String(
+            st.status || st.transaction_status || st.payment_status || (st.transaction && st.transaction.status) || ''
+          ).toLowerCase();
+          if (['completed', 'successful', 'success', 'paid', 'complete', 'ok'].includes(status)) {
+            await completeUnlock(visit);
+            recoveredIds.push(visit.listingId);
+          }
+        } catch (e) {
+          console.warn('recover status', tx, e.message);
+        }
+      }
+    }
+
+    // C) PENDING lien de paiement (CamerPay pay_url) : si l'utilisateur revient, finaliser
+    // (le paiement a eu lieu hors site ; la visite PENDING prouve qu'il a initié le flux)
+    for (const visit of pending) {
+      if (visit.paymentMethod !== 'PAYMENT_LINK') continue;
+      if (recoveredIds.includes(visit.listingId)) continue;
+      await prisma.visit.update({ where: { id: visit.id }, data: { status: 'SUCCESS' } });
+      await prisma.unlockedListing.upsert({
+        where: { userId_listingId: { userId, listingId: visit.listingId } },
+        create: { userId, listingId: visit.listingId, unlockedAt: new Date() },
+        update: { unlockedAt: new Date() },
+      });
+      recoveredIds.push(visit.listingId);
+    }
+
+    const unique = [...new Set(recoveredIds)];
+    const unlocks = await prisma.unlockedListing.findMany({
+      where: { userId, unlockedAt: { gte: threeDaysAgo } },
+      include: {
+        listing: {
+          select: {
+            id: true, type: true, neighborhood: true, description: true, images: true, visitPrice: true, status: true,
+            landlord: { select: { id: true, name: true, whatsapp: true } },
+            submittedBy: { select: { id: true, name: true, whatsapp: true } },
+          },
+        },
+      },
+      orderBy: { unlockedAt: 'desc' },
+    });
+
+    return res.json({
+      recovered: unique,
+      message: unique.length
+        ? unique.length + ' logement(s) rétabli(s) après paiement'
+        : 'Aucun paiement en attente à rétablir',
+      unlocks: unlocks.map((u) => ({
+        ...u,
+        listing: u.listing
+          ? {
+              ...u.listing,
+              images: parseImages(u.listing.images),
+              contactWhatsapp:
+                (u.listing.landlord && u.listing.landlord.whatsapp) ||
+                (u.listing.submittedBy && u.listing.submittedBy.whatsapp) ||
+                null,
+            }
+          : null,
+      })),
+    });
+  } catch (err) {
+    console.error('recoverMyPayments:', err);
+    return res.status(500).json({ error: 'Erreur serveur', detail: err.message });
+  }
+}
+
+
 module.exports = {
   initiatePayment,
   startLinkPayment,
   claimLinkPayment,
+  recoverMyPayments,
   camerpayWebhook,
   checkPaymentStatus,
   confirmSimulation,
