@@ -8,7 +8,9 @@ const TYPE_LABELS = {
   APPARTEMENT_MODERNE: 'Appartement moderne',
   APPARTEMENT_SIMPLE: 'Appartement simple',
   LOCAL_COMMERCE: 'Local commerce',
-  LOCAL_AUTRE: 'Local autre',
+  LOCAL_AUTRE: 'Local pour autre activité',
+  HOTEL: 'Hôtel',
+  SALLE_FETES: 'Salle de fêtes',
 };
 
 function parseImages(images) {
@@ -61,7 +63,7 @@ async function submitListing(req, res) {
     });
 
     res.status(201).json({
-      message: 'Soumission envoyée avec succes.',
+      message: 'Soumission envoyée. Elle sera examinée par un administrateur.',
       listing: {
         id: listing.id,
         type: listing.type,
@@ -410,7 +412,7 @@ async function approveListing(req, res) {
     }
 
     res.json({
-      message: 'Annonce publiée avec succes',
+      message: 'Annonce publiée',
       listing: { ...listing, images: parseImages(listing.images) },
     });
   } catch (err) {
