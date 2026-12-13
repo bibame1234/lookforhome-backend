@@ -653,28 +653,45 @@ async function claimLinkPayment(req, res) {
       },
       orderBy: { createdAt: 'desc' },
     });
+    // Déjà débloqué ?
+    const existingUnlock = await prisma.unlockedListing.findUnique({
+      where: { userId_listingId: { userId, listingId } },
+    });
+    if (existingUnlock) {
+      const threeDays = 3 * 24 * 60 * 60 * 1000;
+      if (Date.now() - new Date(existingUnlock.unlockedAt).getTime() < threeDays) {
+        const payload = await buildUnlockedPayload(listingId, existingUnlock.unlockedAt);
+        return res.json({ message: 'Déjà débloqué', unlocked: true, ...payload });
+      }
+    }
+
+    // Visite déjà SUCCESS (webhook)
+    const successVisit = await prisma.visit.findFirst({
+      where: { userId, listingId, status: 'SUCCESS' },
+      orderBy: { createdAt: 'desc' },
+    });
+    if (successVisit) {
+      await prisma.unlockedListing.upsert({
+        where: { userId_listingId: { userId, listingId } },
+        create: { userId, listingId, unlockedAt: new Date() },
+        update: { unlockedAt: new Date() },
+      });
+      const payload = await buildUnlockedPayload(listingId, new Date());
+      return res.json({ message: 'Paiement confirmé', unlocked: true, ...payload });
+    }
+
     if (!pending) {
       return res.status(400).json({
-        error: 'Aucune tentative de paiement récente. Cliquez d’abord sur « Visiter et contacter » puis payez sur CamerPay.',
+        error: 'Aucun paiement confirmé. Si vous avez payé, attendez la confirmation ou contactez le support.',
         unlocked: false,
       });
     }
 
-    await prisma.visit.update({
-      where: { id: pending.id },
-      data: { status: 'SUCCESS' },
-    });
-    await prisma.unlockedListing.upsert({
-      where: { userId_listingId: { userId, listingId } },
-      create: { userId, listingId, unlockedAt: new Date() },
-      update: { unlockedAt: new Date() },
-    });
-
-    const payload = await buildUnlockedPayload(listingId, new Date());
-    return res.json({
-      message: 'Paiement confirmé. Logement débloqué 3 jours.',
-      unlocked: true,
-      ...payload,
+    // Ne débloque PAS automatiquement un PENDING (paiement peut avoir échoué)
+    return res.status(402).json({
+      error: 'Paiement non confirmé. Le logement reste bloqué jusqu’à validation du paiement.',
+      unlocked: false,
+      status: 'PENDING',
     });
   } catch (err) {
     console.error('claimLinkPayment:', err);
@@ -721,6 +738,8 @@ async function recoverMyPayments(req, res) {
           if (['completed', 'successful', 'success', 'paid', 'complete', 'ok'].includes(status)) {
             await completeUnlock(visit);
             recoveredIds.push(visit.listingId);
+          } else if (['failed', 'failure', 'cancelled', 'canceled', 'expired'].includes(status)) {
+            await prisma.visit.update({ where: { id: visit.id }, data: { status: 'FAILED' } });
           }
         } catch (e) {
           console.warn('recover status', tx, e.message);
@@ -728,19 +747,8 @@ async function recoverMyPayments(req, res) {
       }
     }
 
-    // C) PENDING lien de paiement (CamerPay pay_url) : si l'utilisateur revient, finaliser
-    // (le paiement a eu lieu hors site ; la visite PENDING prouve qu'il a initié le flux)
-    for (const visit of pending) {
-      if (visit.paymentMethod !== 'PAYMENT_LINK') continue;
-      if (recoveredIds.includes(visit.listingId)) continue;
-      await prisma.visit.update({ where: { id: visit.id }, data: { status: 'SUCCESS' } });
-      await prisma.unlockedListing.upsert({
-        where: { userId_listingId: { userId, listingId: visit.listingId } },
-        create: { userId, listingId: visit.listingId, unlockedAt: new Date() },
-        update: { unlockedAt: new Date() },
-      });
-      recoveredIds.push(visit.listingId);
-    }
+    // C) Liens de paiement : NE PAS débloquer sans confirmation CamerPay / webhook
+    // (évite déblocage si paiement échoué)
 
     const unique = [...new Set(recoveredIds)];
     const unlocks = await prisma.unlockedListing.findMany({
