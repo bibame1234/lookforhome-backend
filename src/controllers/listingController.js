@@ -8,7 +8,7 @@ const TYPE_LABELS = {
   APPARTEMENT_MODERNE: 'Appartement moderne',
   APPARTEMENT_SIMPLE: 'Appartement simple',
   LOCAL_COMMERCE: 'Local commerce',
-  LOCAL_AUTRE: 'Local pour autre activité',
+  LOCAL_AUTRE: 'Local autre',
   HOTEL: 'Hôtel',
   SALLE_FETES: 'Salle de fêtes',
 };
@@ -64,14 +64,7 @@ async function submitListing(req, res) {
 
     res.status(201).json({
       message: 'Soumission envoyée. Elle sera examinée par un administrateur.',
-      listing: {
-        id: listing.id,
-        type: listing.type,
-        status: listing.status,
-        neighborhood: listing.neighborhood,
-        city: listing.city,
-        createdAt: listing.createdAt,
-      },
+      listing,
     });
   } catch (err) {
     console.error('Submit listing error:', err);
@@ -136,17 +129,10 @@ async function deleteMyListing(req, res) {
 
 async function getPublishedListings(req, res) {
   try {
-    // S'assurer que la colonne paymentLink existe (idempotent)
-    try {
-      await prisma.$executeRawUnsafe(
-        'ALTER TABLE "listings" ADD COLUMN IF NOT EXISTS "paymentLink" TEXT'
-      );
-    } catch (e) { /* ignore */ }
-
     const { type, neighborhood, city, page = 1, limit = 20 } = req.query;
     const where = { status: 'PUBLISHED' };
     if (type) where.type = type;
-    if (neighborhood) where.neighborhood = { contains: neighborhood, mode: 'insensitive' };
+    if (neighborhood) where.neighborhood = { contains: neighborhood };
     if (city) where.city = String(city).toUpperCase();
 
     const [listings, total] = await Promise.all([
@@ -204,7 +190,7 @@ async function getPublishedListings(req, res) {
       const allImgs = parseImages(l.images);
       const coverImage = allImgs[0] || null;
       const isFree = Number(l.visitPrice) <= 0;
-      const isUnlocked = unlockedIds.includes(l.id);
+      const isUnlocked = unlockedIds.includes(l.id) || isFree;
       const contact =
         (l.landlord && l.landlord.whatsapp) ||
         (l.submittedBy && l.submittedBy.whatsapp) ||
@@ -372,9 +358,9 @@ async function approveListing(req, res) {
     if (req.body.visitPrice !== undefined && req.body.visitPrice !== null && req.body.visitPrice !== '') {
       dataUpdate.visitPrice = Number(req.body.visitPrice);
     }
-    let paymentLinkToSet = undefined;
     if (req.body.paymentLink !== undefined) {
-      paymentLinkToSet = String(req.body.paymentLink || '').trim() || null;
+      const link = String(req.body.paymentLink || '').trim();
+      dataUpdate.paymentLink = link || null;
     }
     if (req.body.coverIndex != null || req.body.images) {
       const existing = await prisma.listing.findUnique({ where: { id: req.params.id } });
@@ -396,27 +382,52 @@ async function approveListing(req, res) {
       },
     });
 
-    if (paymentLinkToSet !== undefined) {
-      try {
-        await prisma.$executeRawUnsafe(
-          'ALTER TABLE "listings" ADD COLUMN IF NOT EXISTS "paymentLink" TEXT'
-        );
-        await prisma.$executeRawUnsafe(
-          'UPDATE "listings" SET "paymentLink" = $1 WHERE id = $2',
-          paymentLinkToSet,
-          req.params.id
-        );
-      } catch (e) {
-        console.warn('paymentLink update:', e.message);
-      }
-    }
-
     res.json({
       message: 'Annonce publiée',
       listing: { ...listing, images: parseImages(listing.images) },
     });
   } catch (err) {
     console.error('approveListing:', err);
+    // Colonne paymentLink absente → créer puis réessayer une fois
+    if (err.message && err.message.includes('paymentLink')) {
+      try {
+        await prisma.$executeRawUnsafe('ALTER TABLE "listings" ADD COLUMN IF NOT EXISTS "paymentLink" TEXT');
+        const dataUpdate = {
+          status: 'PUBLISHED',
+          publishedAt: new Date(),
+        };
+        if (req.body.city) dataUpdate.city = String(req.body.city).toUpperCase();
+        if (req.body.visitPrice !== undefined && req.body.visitPrice !== null && req.body.visitPrice !== '') {
+          dataUpdate.visitPrice = Number(req.body.visitPrice);
+        }
+        if (req.body.paymentLink !== undefined) {
+          dataUpdate.paymentLink = String(req.body.paymentLink || '').trim() || null;
+        }
+        if (req.body.coverIndex != null || req.body.images) {
+          const existing = await prisma.listing.findUnique({ where: { id: req.params.id } });
+          let imgs = parseImages(existing?.images);
+          if (Array.isArray(req.body.images) && req.body.images.length) imgs = req.body.images;
+          const ci = Number(req.body.coverIndex) || 0;
+          if (imgs.length && ci >= 0 && ci < imgs.length) {
+            const [picked] = imgs.splice(ci, 1);
+            imgs.unshift(picked);
+          }
+          dataUpdate.images = JSON.stringify(imgs);
+        }
+        const listing = await prisma.listing.update({
+          where: { id: req.params.id },
+          data: dataUpdate,
+          include: { submittedBy: { select: { id: true, name: true, whatsapp: true } } },
+        });
+        return res.json({
+          message: 'Annonce publiée',
+          listing: { ...listing, images: parseImages(listing.images) },
+        });
+      } catch (err2) {
+        console.error('approveListing retry:', err2);
+        return res.status(500).json({ error: 'Erreur serveur', detail: err2.message });
+      }
+    }
     res.status(500).json({ error: 'Erreur serveur', detail: err.message });
   }
 }
