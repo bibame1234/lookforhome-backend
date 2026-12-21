@@ -38,13 +38,17 @@ async function buildUnlockedPayload(listingId, unlockedAt) {
   if (!full) return null;
   const imgs = parseImages(full.images);
   const contact = full.landlord?.whatsapp || full.submittedBy?.whatsapp || null;
+  const isFree = Number(full.visitPrice) <= 0;
+  // Gratuit : pas d'expiration ; payant : 3 jours
   const base = unlockedAt ? new Date(unlockedAt).getTime() : Date.now();
-  const until = new Date(base + 3 * 24 * 60 * 60 * 1000).toISOString();
+  const until = isFree ? null : new Date(base + 3 * 24 * 60 * 60 * 1000).toISOString();
   return {
     unlockedUntil: until,
+    isFree,
     listing: {
       id: full.id,
       isUnlocked: true,
+      isFree,
       images: imgs,
       coverImage: imgs[0] || null,
       contactWhatsapp: contact,
@@ -72,9 +76,13 @@ async function initiatePayment(req, res) {
     const existing = await prisma.unlockedListing.findUnique({
       where: { userId_listingId: { userId, listingId } },
     });
+    const amount = Number(listing.visitPrice) || 0;
     if (existing) {
       const threeDays = 3 * 24 * 60 * 60 * 1000;
-      if (Date.now() - new Date(existing.unlockedAt).getTime() < threeDays) {
+      const stillValid =
+        amount <= 0 ||
+        Date.now() - new Date(existing.unlockedAt).getTime() < threeDays;
+      if (stillValid) {
         const payload = await buildUnlockedPayload(listingId, existing.unlockedAt);
         return res.json({
           message: 'Ce logement est déjà débloqué pour vous',
@@ -84,8 +92,6 @@ async function initiatePayment(req, res) {
         });
       }
     }
-
-    const amount = Number(listing.visitPrice) || 0;
 
     // Gratuit : pas de téléphone / paiement requis
     if (amount <= 0) {
@@ -222,61 +228,6 @@ async function completeUnlock(visit) {
 
 async function confirmSimulation(req, res) {
   try {
-    // En production avec CamerPay/Campay : JAMAIS débloquer sans statut SUCCESS réel
-    const allowSim = String(process.env.ALLOW_PAYMENT_SIMULATION || '').toLowerCase() === 'true';
-    const livePay =
-      (camerpay.isConfigured && camerpay.isConfigured()) ||
-      (campay.isConfigured && campay.isConfigured());
-    if (livePay && !allowSim) {
-      const { transactionId, listingId } = req.body || {};
-      const userId = req.user.id;
-      // Si une visite SUCCESS existe déjà, renvoyer le payload (idempotent)
-      if (transactionId) {
-        const visit = await prisma.visit.findFirst({ where: { transactionId, userId } });
-        if (visit && visit.status === 'SUCCESS') {
-          const payload = await buildUnlockedPayload(visit.listingId, new Date());
-          return res.json({ message: 'Déjà confirmé', unlocked: true, status: 'SUCCESSFUL', ...payload });
-        }
-        if (visit && visit.transactionId && !String(visit.transactionId).startsWith('SIM-')) {
-          // Vérifier chez CamerPay
-          if (camerpay.isConfigured && camerpay.isConfigured()) {
-            try {
-              const st = await camerpay.getStatus(visit.transactionId);
-              const status = String(st.status || st.transaction_status || st.payment_status || '').toLowerCase();
-              if (['completed', 'successful', 'success', 'paid'].includes(status)) {
-                await completeUnlock(visit);
-                const payload = await buildUnlockedPayload(visit.listingId, new Date());
-                return res.json({ message: 'Paiement confirmé', unlocked: true, status: 'SUCCESSFUL', ...payload });
-              }
-              return res.status(402).json({
-                error: 'Paiement non confirmé par CamerPay',
-                status: status || 'PENDING',
-                unlocked: false,
-              });
-            } catch (e) {
-              return res.status(402).json({ error: 'Impossible de vérifier le paiement', unlocked: false, detail: e.message });
-            }
-          }
-        }
-      }
-      if (listingId) {
-        const existing = await prisma.unlockedListing.findUnique({
-          where: { userId_listingId: { userId, listingId } },
-        });
-        if (existing) {
-          const threeDays = 3 * 24 * 60 * 60 * 1000;
-          if (Date.now() - new Date(existing.unlockedAt).getTime() < threeDays) {
-            const payload = await buildUnlockedPayload(listingId, existing.unlockedAt);
-            return res.json({ unlocked: true, alreadyUnlocked: true, ...payload });
-          }
-        }
-      }
-      return res.status(403).json({
-        error: 'Simulation désactivée : le déblocage nécessite un paiement CamerPay confirmé',
-        unlocked: false,
-      });
-    }
-
     const { transactionId, listingId } = req.body || {};
     const userId = req.user.id;
     let visit = null;
@@ -330,7 +281,10 @@ async function unlockListing(req, res) {
       where: { userId_listingId: { userId, listingId } },
     });
     if (existing) {
-      const stillValid = Date.now() - new Date(existing.unlockedAt).getTime() < 3 * 24 * 60 * 60 * 1000;
+      const listingPrice = Number((await prisma.listing.findUnique({ where: { id: listingId }, select: { visitPrice: true } }))?.visitPrice || 0);
+      const stillValid =
+        listingPrice <= 0 ||
+        Date.now() - new Date(existing.unlockedAt).getTime() < 3 * 24 * 60 * 60 * 1000;
       if (stillValid) {
         const payload = await buildUnlockedPayload(listingId, existing.unlockedAt);
         return res.json({
@@ -391,9 +345,8 @@ async function checkPaymentStatus(req, res) {
     if (camerpay.isConfigured && camerpay.isConfigured()) {
       try {
         const st = await camerpay.getStatus(transactionId);
-        const status = String(st.status || st.transaction_status || st.payment_status || (st.data && st.data.status) || '').toLowerCase();
-        console.log('[CamerPay status raw]', JSON.stringify(st).slice(0, 500));
-        if (['completed', 'successful', 'success', 'paid', 'complete', 'ok'].includes(status)) {
+        const status = String(st.status || st.transaction_status || '').toLowerCase();
+        if (['completed', 'successful', 'success', 'paid'].includes(status)) {
           await completeUnlock(visit);
           const payload = await buildUnlockedPayload(visit.listingId, new Date());
           return res.json({ status: 'SUCCESSFUL', unlocked: true, ...payload });
@@ -459,33 +412,40 @@ async function campayWebhook(req, res) {
 async function myUnlocks(req, res) {
   try {
     const threeDaysAgo = new Date(Date.now() - 3 * 24 * 60 * 60 * 1000);
+    // Payants : max 3 jours ; gratuits : restent visibles sans expiration
     const unlocks = await prisma.unlockedListing.findMany({
-      where: { userId: req.user.id, unlockedAt: { gte: threeDaysAgo } },
+      where: {
+        userId: req.user.id,
+        OR: [
+          { unlockedAt: { gte: threeDaysAgo } },
+          { listing: { visitPrice: { lte: 0 } } },
+        ],
+      },
       include: {
         listing: {
           select: {
-            id: true, type: true, neighborhood: true, description: true, images: true, visitPrice: true, status: true,
-            landlord: { select: { id: true, name: true, whatsapp: true } },
-            submittedBy: { select: { id: true, name: true, whatsapp: true } },
+            id: true, type: true, neighborhood: true, images: true, visitPrice: true, status: true,
+            description: true,
           },
         },
       },
       orderBy: { unlockedAt: 'desc' },
     });
     res.json({
-      unlocks: unlocks.map((u) => ({
-        ...u,
-        listing: u.listing
-          ? {
-              ...u.listing,
-              images: parseImages(u.listing.images),
-              contactWhatsapp:
-                (u.listing.landlord && u.listing.landlord.whatsapp) ||
-                (u.listing.submittedBy && u.listing.submittedBy.whatsapp) ||
-                null,
-            }
-          : null,
-      })),
+      unlocks: unlocks.map((u) => {
+        const isFree = Number(u.listing?.visitPrice || 0) <= 0;
+        return {
+          ...u,
+          isFree,
+          // gratuit : pas de date de fin
+          expiresAt: isFree
+            ? null
+            : new Date(new Date(u.unlockedAt).getTime() + 3 * 24 * 60 * 60 * 1000).toISOString(),
+          listing: u.listing
+            ? { ...u.listing, images: parseImages(u.listing.images), isFree }
+            : null,
+        };
+      }),
     });
   } catch (err) {
     res.status(500).json({ error: 'Erreur serveur' });
@@ -568,234 +528,8 @@ async function camerpayWebhook(req, res) {
   }
 }
 
-
-async function startLinkPayment(req, res) {
-  try {
-    const { listingId } = req.body || {};
-    const userId = req.user.id;
-    if (!listingId) return res.status(400).json({ error: 'listingId requis' });
-
-    const listing = await prisma.listing.findFirst({
-      where: { id: listingId, status: 'PUBLISHED' },
-    });
-    if (!listing) return res.status(404).json({ error: 'Annonce introuvable' });
-
-    const amount = Number(listing.visitPrice) || 0;
-    if (amount <= 0) {
-      return res.status(400).json({ error: 'Annonce gratuite : pas de lien de paiement' });
-    }
-    if (!listing.paymentLink) {
-      return res.status(400).json({
-        error: 'Aucun lien de paiement CamerPay configuré pour cette annonce. Contactez le support.',
-      });
-    }
-
-    // déjà débloqué ?
-    const existing = await prisma.unlockedListing.findUnique({
-      where: { userId_listingId: { userId, listingId } },
-    });
-    if (existing) {
-      const threeDays = 3 * 24 * 60 * 60 * 1000;
-      if (Date.now() - new Date(existing.unlockedAt).getTime() < threeDays) {
-        const payload = await buildUnlockedPayload(listingId, existing.unlockedAt);
-        return res.json({ alreadyUnlocked: true, unlocked: true, ...payload });
-      }
-    }
-
-    const txId = `LINK-${userId.slice(-6)}-${listingId.slice(-6)}-${Date.now()}`;
-    await prisma.visit.create({
-      data: {
-        userId,
-        listingId,
-        amount,
-        paymentMethod: 'PAYMENT_LINK',
-        transactionId: txId,
-        status: 'PENDING',
-      },
-    });
-
-    return res.status(201).json({
-      mode: 'payment_link',
-      message: 'Redirection vers le lien de paiement',
-      transactionId: txId,
-      paymentLink: listing.paymentLink,
-      amount,
-    });
-  } catch (err) {
-    console.error('startLinkPayment:', err);
-    return res.status(500).json({ error: 'Erreur serveur', detail: err.message });
-  }
-}
-
-async function claimLinkPayment(req, res) {
-  try {
-    const { listingId } = req.body || {};
-    const userId = req.user.id;
-    if (!listingId) return res.status(400).json({ error: 'listingId requis' });
-
-    const listing = await prisma.listing.findFirst({
-      where: { id: listingId, status: 'PUBLISHED' },
-    });
-    if (!listing) return res.status(404).json({ error: 'Annonce introuvable' });
-    if (!listing.paymentLink) {
-      return res.status(400).json({ error: 'Cette annonce n’utilise pas de lien de paiement' });
-    }
-
-    // Visite PENDING récente (2 h) = l’utilisateur est bien passé par « Payer »
-    const since = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
-    const pending = await prisma.visit.findFirst({
-      where: {
-        userId,
-        listingId,
-        paymentMethod: 'PAYMENT_LINK',
-        status: 'PENDING',
-        createdAt: { gte: since },
-      },
-      orderBy: { createdAt: 'desc' },
-    });
-    // Déjà débloqué ?
-    const existingUnlock = await prisma.unlockedListing.findUnique({
-      where: { userId_listingId: { userId, listingId } },
-    });
-    if (existingUnlock) {
-      const threeDays = 3 * 24 * 60 * 60 * 1000;
-      if (Date.now() - new Date(existingUnlock.unlockedAt).getTime() < threeDays) {
-        const payload = await buildUnlockedPayload(listingId, existingUnlock.unlockedAt);
-        return res.json({ message: 'Déjà débloqué', unlocked: true, ...payload });
-      }
-    }
-
-    // Visite déjà SUCCESS (webhook)
-    const successVisit = await prisma.visit.findFirst({
-      where: { userId, listingId, status: 'SUCCESS' },
-      orderBy: { createdAt: 'desc' },
-    });
-    if (successVisit) {
-      await prisma.unlockedListing.upsert({
-        where: { userId_listingId: { userId, listingId } },
-        create: { userId, listingId, unlockedAt: new Date() },
-        update: { unlockedAt: new Date() },
-      });
-      const payload = await buildUnlockedPayload(listingId, new Date());
-      return res.json({ message: 'Paiement confirmé', unlocked: true, ...payload });
-    }
-
-    if (!pending) {
-      return res.status(400).json({
-        error: 'Aucun paiement confirmé. Si vous avez payé, attendez la confirmation ou contactez le support.',
-        unlocked: false,
-      });
-    }
-
-    // Ne débloque PAS automatiquement un PENDING (paiement peut avoir échoué)
-    return res.status(402).json({
-      error: 'Paiement non confirmé. Le logement reste bloqué jusqu’à validation du paiement.',
-      unlocked: false,
-      status: 'PENDING',
-    });
-  } catch (err) {
-    console.error('claimLinkPayment:', err);
-    return res.status(500).json({ error: 'Erreur serveur', detail: err.message });
-  }
-}
-
-
-
-async function recoverMyPayments(req, res) {
-  try {
-    const userId = req.user.id;
-    const since = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
-    const threeDaysAgo = new Date(Date.now() - 3 * 24 * 60 * 60 * 1000);
-    const recoveredIds = [];
-
-    // A) Visites SUCCESS sans UnlockedListing → réparer
-    const successes = await prisma.visit.findMany({
-      where: { userId, status: 'SUCCESS', createdAt: { gte: threeDaysAgo } },
-    });
-    for (const visit of successes) {
-      await prisma.unlockedListing.upsert({
-        where: { userId_listingId: { userId, listingId: visit.listingId } },
-        create: { userId, listingId: visit.listingId, unlockedAt: visit.createdAt || new Date() },
-        update: {},
-      });
-      recoveredIds.push(visit.listingId);
-    }
-
-    // B) PENDING avec vrai UUID CamerPay → vérifier statut
-    const pending = await prisma.visit.findMany({
-      where: { userId, status: 'PENDING', createdAt: { gte: since } },
-      orderBy: { createdAt: 'desc' },
-    });
-    for (const visit of pending) {
-      const tx = String(visit.transactionId || '');
-      if (tx.startsWith('LINK-') || tx.startsWith('SIM-') || tx.startsWith('FREE')) continue;
-      if (camerpay.isConfigured && camerpay.isConfigured()) {
-        try {
-          const st = await camerpay.getStatus(tx);
-          const status = String(
-            st.status || st.transaction_status || st.payment_status || (st.transaction && st.transaction.status) || ''
-          ).toLowerCase();
-          if (['completed', 'successful', 'success', 'paid', 'complete', 'ok'].includes(status)) {
-            await completeUnlock(visit);
-            recoveredIds.push(visit.listingId);
-          } else if (['failed', 'failure', 'cancelled', 'canceled', 'expired'].includes(status)) {
-            await prisma.visit.update({ where: { id: visit.id }, data: { status: 'FAILED' } });
-          }
-        } catch (e) {
-          console.warn('recover status', tx, e.message);
-        }
-      }
-    }
-
-    // C) Liens de paiement : NE PAS débloquer sans confirmation CamerPay / webhook
-    // (évite déblocage si paiement échoué)
-
-    const unique = [...new Set(recoveredIds)];
-    const unlocks = await prisma.unlockedListing.findMany({
-      where: { userId, unlockedAt: { gte: threeDaysAgo } },
-      include: {
-        listing: {
-          select: {
-            id: true, type: true, neighborhood: true, description: true, images: true, visitPrice: true, status: true,
-            landlord: { select: { id: true, name: true, whatsapp: true } },
-            submittedBy: { select: { id: true, name: true, whatsapp: true } },
-          },
-        },
-      },
-      orderBy: { unlockedAt: 'desc' },
-    });
-
-    return res.json({
-      recovered: unique,
-      message: unique.length
-        ? unique.length + ' logement(s) rétabli(s) après paiement'
-        : 'Aucun paiement en attente à rétablir',
-      unlocks: unlocks.map((u) => ({
-        ...u,
-        listing: u.listing
-          ? {
-              ...u.listing,
-              images: parseImages(u.listing.images),
-              contactWhatsapp:
-                (u.listing.landlord && u.listing.landlord.whatsapp) ||
-                (u.listing.submittedBy && u.listing.submittedBy.whatsapp) ||
-                null,
-            }
-          : null,
-      })),
-    });
-  } catch (err) {
-    console.error('recoverMyPayments:', err);
-    return res.status(500).json({ error: 'Erreur serveur', detail: err.message });
-  }
-}
-
-
 module.exports = {
   initiatePayment,
-  startLinkPayment,
-  claimLinkPayment,
-  recoverMyPayments,
   camerpayWebhook,
   checkPaymentStatus,
   confirmSimulation,
